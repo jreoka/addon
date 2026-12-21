@@ -5,7 +5,6 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use futures_util::future::join_all;
 use moka::future::Cache;
 use reqwest::{
     header::{ACCEPT, USER_AGENT},
@@ -23,6 +22,12 @@ use crate::{
 };
 
 const MAX_PLAYLIST_BYTES: usize = 2 * 1024 * 1024;
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(8);
+const PROBE_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+const PROBE_READ_TIMEOUT: Duration = Duration::from_secs(3);
+const LOOKUP_SLOT_TIMEOUT: Duration = Duration::from_secs(14);
+const GRACE_WINDOW: Duration = Duration::from_secs(2);
+const MAX_CANDIDATES: usize = 20;
 
 #[derive(Clone, Debug)]
 pub struct StreamChoice {
@@ -293,7 +298,7 @@ impl Resolver {
         }
 
         let permit = match tokio::time::timeout(
-            Duration::from_secs(26),
+            LOOKUP_SLOT_TIMEOUT,
             self.lookup_slots.clone().acquire_owned(),
         )
         .await
@@ -630,7 +635,7 @@ async fn verify_candidate(client: &Client, candidate: Candidate) -> Option<Strea
             candidate.agent,
             candidate.referer.as_deref(),
             None,
-            Duration::from_secs(6),
+            PROBE_FETCH_TIMEOUT,
         )
         .await?;
         let status = response.status();
@@ -643,7 +648,7 @@ async fn verify_candidate(client: &Client, candidate: Candidate) -> Option<Strea
         {
             bail!("playlist exceeds inspect limit");
         }
-        let raw = read_limited(response, MAX_PLAYLIST_BYTES, Duration::from_secs(5)).await?;
+        let raw = read_limited(response, MAX_PLAYLIST_BYTES, PROBE_READ_TIMEOUT).await?;
         let text = String::from_utf8(raw).context("playlist is not UTF-8")?;
         if !text
             .trim_start_matches('\u{feff}')
@@ -735,60 +740,102 @@ where
     }
 }
 
+fn is_strong_hit(choice: &StreamChoice, playback_mode: PlaybackMode) -> bool {
+    if choice.provider == "Cinejoy" {
+        return false;
+    }
+    if playback_mode == PlaybackMode::Direct && !choice.is_direct(playback_mode) {
+        return false;
+    }
+    choice.variant.nominal_height() >= 1080
+}
+
+enum DiscoveryEvent {
+    Discovered(Vec<Candidate>),
+    Verified(Option<StreamChoice>),
+}
+
 async fn discover_best(
     client: &Client,
     title: &Title,
     playback_mode: PlaybackMode,
     health: &ProviderHealthRegistry,
 ) -> Option<StreamChoice> {
-    let budget = Duration::from_secs(12);
-    let (
-        movy_r,
-        vix_r,
-        vidsrc_r,
-        vidfast_r,
-        autoembed_r,
-        rivestream_r,
-        castle_r,
-        vidzee_r,
-        cinejoy_r,
-        miruro_r,
-        allanime_r,
-    ) = tokio::join!(
-        run_provider("movy", health, budget, || movy::discover(client, title)),
-        run_provider("vixsrc", health, budget, || vixsrc::discover(client, title)),
-        run_provider("vidsrc", health, budget, || vidsrc::discover(client, title)),
-        run_provider("vidfast", health, budget, || vidfast::discover(client, title)),
-        run_provider("autoembed", health, budget, || autoembed::discover(client, title)),
-        run_provider("rivestream", health, budget, || rivestream::discover(client, title)),
-        run_provider("castle", health, budget, || castle::discover(client, title)),
-        run_provider("vidzee", health, budget, || vidzee::discover(client, title)),
-        run_provider("cinejoy", health, budget, || cinejoy::discover(client, title)),
-        run_provider("miruro", health, budget, || miruro::discover(client, title)),
-        run_provider("allanime", health, budget, || allanime::discover(client, title)),
-    );
-    let mut candidates: Vec<Candidate> = Vec::new();
-    for group in [
-        movy_r, vix_r, vidsrc_r, vidfast_r, autoembed_r, rivestream_r,
-        castle_r, vidzee_r, cinejoy_r, miruro_r, allanime_r,
-    ] {
-        candidates.extend(group);
+    let mut tasks = tokio::task::JoinSet::new();
+
+    macro_rules! spawn_provider {
+        ($id:literal, $func:path) => {{
+            let client = client.clone();
+            let title = title.clone();
+            let health = health.clone();
+            tasks.spawn(async move {
+                DiscoveryEvent::Discovered(
+                    run_provider($id, &health, PROVIDER_TIMEOUT, || $func(&client, &title)).await,
+                )
+            });
+        }};
     }
+
+    spawn_provider!("movy", movy::discover);
+    spawn_provider!("vixsrc", vixsrc::discover);
+    spawn_provider!("vidsrc", vidsrc::discover);
+    spawn_provider!("vidfast", vidfast::discover);
+    spawn_provider!("autoembed", autoembed::discover);
+    spawn_provider!("rivestream", rivestream::discover);
+    spawn_provider!("castle", castle::discover);
+    spawn_provider!("vidzee", vidzee::discover);
+    spawn_provider!("cinejoy", cinejoy::discover);
+    spawn_provider!("miruro", miruro::discover);
+    spawn_provider!("allanime", allanime::discover);
+
     let mut seen = std::collections::HashSet::new();
-    candidates.retain(|candidate| seen.insert(candidate.url.clone()));
-    candidates.truncate(20);
-    if candidates.is_empty() {
-        return None;
+    let mut verified: Vec<StreamChoice> = Vec::new();
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next = match grace_deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    joined = tasks.join_next() => joined,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        tasks.abort_all();
+                        break;
+                    }
+                }
+            }
+            None => tasks.join_next().await,
+        };
+        let Some(joined) = next else {
+            break;
+        };
+        let Ok(event) = joined else {
+            continue;
+        };
+        match event {
+            DiscoveryEvent::Discovered(found) => {
+                for candidate in found {
+                    if seen.len() >= MAX_CANDIDATES {
+                        break;
+                    }
+                    if seen.insert(candidate.url.clone()) {
+                        let client = client.clone();
+                        tasks.spawn(async move {
+                            DiscoveryEvent::Verified(verify_candidate(&client, candidate).await)
+                        });
+                    }
+                }
+            }
+            DiscoveryEvent::Verified(Some(choice)) => {
+                if grace_deadline.is_none() && is_strong_hit(&choice, playback_mode) {
+                    grace_deadline = Some(tokio::time::Instant::now() + GRACE_WINDOW);
+                }
+                verified.push(choice);
+            }
+            DiscoveryEvent::Verified(None) => {}
+        }
     }
-    let verified: Vec<StreamChoice> = join_all(
-        candidates
-            .into_iter()
-            .map(|candidate| verify_candidate(client, candidate)),
-    )
-    .await
-    .into_iter()
-    .flatten()
-    .collect();
+
     choose_best(verified, playback_mode)
 }
 
@@ -896,6 +943,34 @@ mod tests {
             "VidSrc"
         );
         assert!(choose_best(Vec::new(), PlaybackMode::Auto).is_none());
+    }
+
+    #[test]
+    fn strong_hit_requires_reliable_1080p_and_mode_compatibility() {
+        let make = |provider, w, h, direct_mode| {
+            StreamChoice::new(
+                &Candidate {
+                    provider,
+                    url: format!("https://cdn.example/{provider}/master.m3u8"),
+                    agent: Agent::Chrome,
+                    referer: None,
+                    direct: direct_mode,
+                    quality_hint: None,
+                },
+                Variant {
+                    width: w,
+                    height: h,
+                    bandwidth: 6_000_000,
+                    codecs: Some("avc1.640028,mp4a.40.2".into()),
+                    video_range: None,
+                },
+            )
+        };
+        assert!(is_strong_hit(&make("Movy", 1920, 1080, DirectMode::NativeHeaders), PlaybackMode::Proxy));
+        assert!(is_strong_hit(&make("Movy", 3840, 2160, DirectMode::NativeHeaders), PlaybackMode::Direct));
+        assert!(!is_strong_hit(&make("Movy", 1280, 720, DirectMode::NativeHeaders), PlaybackMode::Proxy));
+        assert!(!is_strong_hit(&make("Cinejoy", 3840, 2160, DirectMode::NativeHeaders), PlaybackMode::Proxy));
+        assert!(!is_strong_hit(&make("VidSrc", 1920, 1080, DirectMode::ProxyOnly), PlaybackMode::Direct));
     }
 
     #[test]
