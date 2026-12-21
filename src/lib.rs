@@ -5,4 +5,5 @@ pub mod providers;
 pub mod proxy;
 pub mod resolver;
 pub mod server;
+pub mod subtitles;
 pub mod types;

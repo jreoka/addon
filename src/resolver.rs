@@ -6,10 +6,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use moka::future::Cache;
-use reqwest::{
-    header::{ACCEPT, USER_AGENT},
-    Client, Method, Url,
-};
+use reqwest::{Client, Method, Url};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
@@ -17,7 +14,7 @@ use crate::{
     config::{Config, PlaybackMode},
     hls::{inspect_playlist, Variant},
     providers::{allanime, autoembed, castle, cinejoy, miruro, movy, rivestream, vidfast, vidsrc, vidzee, vixsrc},
-    proxy::{fetch_follow, outbound_client, read_limited, CHROME_UA},
+    proxy::{fetch_follow, outbound_client, read_limited},
     types::{Agent, Candidate, DirectMode, MediaType, RequestKey, Title},
 };
 
@@ -343,7 +340,7 @@ impl Resolver {
         choice
     }
 
-    async fn title_for(&self, key: &RequestKey) -> Result<Title> {
+    pub async fn title_for(&self, key: &RequestKey) -> Result<Title> {
         let meta_key = format!("{:?}:{}", key.media_type, key.base_id);
         if let Some(base) = self.metadata.get(&meta_key).await {
             let mut title = (*base).clone();
@@ -390,25 +387,24 @@ fn tmdb_type_path(media_type: MediaType) -> &'static str {
 }
 
 async fn get_metadata_json(client: &Client, url: Url) -> Result<Value> {
-    let response = client
-        .get(url)
-        .header(USER_AGENT, CHROME_UA)
-        .header(ACCEPT, "application/json")
-        .timeout(Duration::from_secs(4))
-        .send()
-        .await
-        .map_err(|_| anyhow!("metadata request failed"))?;
+    let (_, response) = fetch_follow(
+        client,
+        Method::GET,
+        url.as_str(),
+        Agent::Chrome,
+        None,
+        None,
+        Duration::from_secs(4),
+    )
+    .await
+    .map_err(|_| anyhow!("metadata request failed"))?;
     let status = response.status();
     if !status.is_success() {
         bail!("metadata HTTP {}", status.as_u16());
     }
-    let bytes = response
-        .bytes()
+    let bytes = read_limited(response, 2 * 1024 * 1024, Duration::from_secs(4))
         .await
         .map_err(|_| anyhow!("metadata body failed"))?;
-    if bytes.len() > 2 * 1024 * 1024 {
-        bail!("metadata response too large");
-    }
     serde_json::from_slice(&bytes).context("metadata response was not JSON")
 }
 
