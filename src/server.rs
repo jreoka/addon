@@ -34,7 +34,6 @@ const APP_JS: &str = include_str!("../static/app.js");
 const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
 const CSP_HEADER: &str =
     "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'";
-const MAX_STREAMS: usize = 4;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -185,7 +184,7 @@ pub fn stream_entry(
     }
     json!({
         "name": "Play",
-        "title": choice.title_label(),
+        "title": "Play",
         "url": if direct { choice.url.as_str() } else { playback_url.as_str() },
         "behaviorHints": Value::Object(behavior),
     })
@@ -219,27 +218,30 @@ async fn stream_handler(
     let Some(key) = RequestKey::parse(&kind, &rest) else {
         return json_response(StatusCode::OK, json!({ "streams": [] }), "no-store");
     };
-    let choices = state.resolver.resolve_filtered(&key, None, None).await;
-    let binge_group = format!("play-{}", key.base_id);
     let mut streams = Vec::new();
-    for choice in choices.into_iter().take(MAX_STREAMS) {
+    if let Some(choice) = state.resolver.resolve(&key).await {
+        let binge_group = format!("play-{}", key.base_id);
         let direct = choice.is_direct(state.config.playback_mode);
         let entry = if direct {
-            stream_entry(&choice, &binge_group, String::new(), true)
+            Some(stream_entry(&choice, &binge_group, String::new(), true))
         } else {
-            let token = match state.codec.issue(
-                &choice.url,
-                choice.agent,
-                choice.referer.as_deref(),
-                now_secs(),
-            ) {
-                Ok(token) => token,
-                Err(_) => continue,
-            };
-            let playback_url = format!("{}/p/{token}/play.m3u8", state.public_base(&headers));
-            stream_entry(&choice, &binge_group, playback_url, false)
+            state
+                .codec
+                .issue(
+                    &choice.url,
+                    choice.agent,
+                    choice.referer.as_deref(),
+                    now_secs(),
+                )
+                .ok()
+                .map(|token| {
+                    let playback_url = format!("{}/p/{token}/play.m3u8", state.public_base(&headers));
+                    stream_entry(&choice, &binge_group, playback_url, false)
+                })
         };
-        streams.push(entry);
+        if let Some(entry) = entry {
+            streams.push(entry);
+        }
     }
     let cache = if streams.is_empty() {
         "no-store"
@@ -348,11 +350,14 @@ mod tests {
             false,
         );
         assert_eq!(proxied["name"], "Play");
+        assert_eq!(proxied["title"], "Play");
         assert_eq!(proxied["url"], "https://addon.dill.moe/p/token/play.m3u8");
         assert_eq!(proxied["behaviorHints"]["bingeGroup"], "play-tt0133093");
         assert!(proxied["behaviorHints"].get("proxyHeaders").is_none());
 
         let direct = stream_entry(&choice, "play-tt0133093", String::new(), true);
+        assert_eq!(direct["name"], "Play");
+        assert_eq!(direct["title"], "Play");
         assert_eq!(direct["url"], "https://cdn.example/master.m3u8");
         assert_eq!(direct["behaviorHints"]["notWebReady"], true);
         assert_eq!(direct["behaviorHints"]["bingeGroup"], "play-tt0133093");

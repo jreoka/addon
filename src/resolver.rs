@@ -1,5 +1,4 @@
 use std::{
-    cmp::Reverse,
     collections::HashMap,
     sync::{Arc, Weak},
     time::{Duration, Instant},
@@ -84,10 +83,6 @@ impl StreamChoice {
         )
     }
 
-    pub fn title_label(&self) -> String {
-        self.variant.display_title()
-    }
-
     /// Whether the response for this choice will be a raw upstream URL rather
     /// than the engine's signed relay URL.
     pub fn is_direct(&self, mode: PlaybackMode) -> bool {
@@ -101,10 +96,11 @@ impl StreamChoice {
 
 #[derive(Clone)]
 struct CachedChoice {
-    choice: Vec<StreamChoice>,
+    choice: Option<StreamChoice>,
     valid_until: Instant,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ProviderHealthSnapshot {
     pub id: String,
@@ -164,13 +160,7 @@ impl ProviderHealthRegistry {
         }
     }
 
-    pub fn reset(&self) {
-        self.stats
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-
+    #[cfg(test)]
     pub fn snapshots(&self) -> Vec<ProviderHealthSnapshot> {
         let catalog: &[(&str, &str, &[&str])] = &[
             ("movy", "Movy", &["movie", "series"]),
@@ -254,24 +244,8 @@ impl Resolver {
         &self.http
     }
 
-    pub async fn clear_cache(&self) {
-        self.results.invalidate_all();
-        self.metadata.invalidate_all();
-    }
-
-    pub async fn resolve_filtered(
-        &self,
-        key: &RequestKey,
-        allowed: Option<&[String]>,
-        budget_secs: Option<u64>,
-    ) -> Vec<StreamChoice> {
-        self.resolve_cached(key, allowed, budget_secs).await
-    }
-
-    /// Resolve exactly one best candidate (or none). Successful answers are
-    /// cached briefly; empty answers are negatively cached for less time.
     pub async fn resolve(&self, key: &RequestKey) -> Option<StreamChoice> {
-        self.resolve_cached(key, None, None).await.into_iter().next()
+        self.resolve_cached(key).await
     }
 
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -290,40 +264,17 @@ impl Resolver {
         lock
     }
 
-    /// Every resolution path, including multi-stream requests from both real
-    /// clients, shares one bounded, coalescing, mode/filter-aware cache.
-    fn result_cache_key(
-        key: &RequestKey,
-        allowed: Option<&[String]>,
-        mode: PlaybackMode,
-    ) -> String {
+    fn result_cache_key(key: &RequestKey, mode: PlaybackMode) -> String {
         let mode = match mode {
             PlaybackMode::Auto => "auto",
             PlaybackMode::Direct => "direct",
             PlaybackMode::Proxy => "proxy",
         };
-        match allowed {
-            None => format!("{}:{mode}:all", key.cache_key()),
-            Some(list) => {
-                let mut providers: Vec<String> = list
-                    .iter()
-                    .map(|p| p.trim().to_ascii_lowercase())
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                providers.sort();
-                providers.dedup();
-                format!("{}:{mode}:only={}", key.cache_key(), providers.join(","))
-            }
-        }
+        format!("{}:{mode}", key.cache_key())
     }
 
-    async fn resolve_cached(
-        &self,
-        key: &RequestKey,
-        allowed: Option<&[String]>,
-        budget_secs: Option<u64>,
-    ) -> Vec<StreamChoice> {
-        let cache_key = Self::result_cache_key(key, allowed, self.config.playback_mode);
+    async fn resolve_cached(&self, key: &RequestKey) -> Option<StreamChoice> {
+        let cache_key = Self::result_cache_key(key, self.config.playback_mode);
         if let Some(cached) = self.results.get(&cache_key).await {
             if cached.valid_until > Instant::now() {
                 return cached.choice;
@@ -350,7 +301,7 @@ impl Resolver {
             Ok(Ok(permit)) => permit,
             _ => {
                 tracing::warn!(target: "play_engine::resolver", "all lookup slots are busy");
-                return Vec::new();
+                return None;
             }
         };
 
@@ -359,19 +310,17 @@ impl Resolver {
             Err(err) => {
                 tracing::debug!(target: "play_engine::resolver", reason = %err, "title metadata unavailable");
                 drop(permit);
-                return Vec::new();
+                return None;
             }
         };
-        let choices = discover_ranked(
+        let choice = discover_best(
             &self.http,
             &title,
             self.config.playback_mode,
             &self.health,
-            allowed,
-            budget_secs,
         )
         .await;
-        let ttl = if choices.is_empty() {
+        let ttl = if choice.is_none() {
             self.config.negative_ttl
         } else {
             self.config.cache_ttl
@@ -380,13 +329,13 @@ impl Resolver {
             .insert(
                 cache_key,
                 CachedChoice {
-                    choice: choices.clone(),
+                    choice: choice.clone(),
                     valid_until: Instant::now() + ttl,
                 },
             )
             .await;
         drop(permit);
-        choices
+        choice
     }
 
     async fn title_for(&self, key: &RequestKey) -> Result<Title> {
@@ -736,7 +685,6 @@ async fn verify_candidate(client: &Client, candidate: Candidate) -> Option<Strea
     }
 }
 
-#[cfg(test)]
 fn choose_best(verified: Vec<StreamChoice>, mode: PlaybackMode) -> Option<StreamChoice> {
     if verified.is_empty() {
         return None;
@@ -760,7 +708,6 @@ fn choose_best(verified: Vec<StreamChoice>, mode: PlaybackMode) -> Option<Stream
 async fn run_provider<F, Fut>(
     id: &'static str,
     health: &ProviderHealthRegistry,
-    allowed: Option<&[String]>,
     budget: Duration,
     fut: F,
 ) -> Vec<Candidate>
@@ -768,11 +715,6 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Vec<Candidate>>,
 {
-    if let Some(list) = allowed {
-        if !list.iter().any(|x| x.eq_ignore_ascii_case(id)) {
-            return Vec::new();
-        }
-    }
     if !health.is_available(id) {
         return Vec::new();
     }
@@ -793,15 +735,13 @@ where
     }
 }
 
-async fn discover_ranked(
+async fn discover_best(
     client: &Client,
     title: &Title,
     playback_mode: PlaybackMode,
     health: &ProviderHealthRegistry,
-    allowed: Option<&[String]>,
-    budget_secs: Option<u64>,
-) -> Vec<StreamChoice> {
-    let budget = Duration::from_secs(budget_secs.unwrap_or(12).clamp(3, 25));
+) -> Option<StreamChoice> {
+    let budget = Duration::from_secs(12);
     let (
         movy_r,
         vix_r,
@@ -815,17 +755,17 @@ async fn discover_ranked(
         miruro_r,
         allanime_r,
     ) = tokio::join!(
-        run_provider("movy", health, allowed, budget, || movy::discover(client, title)),
-        run_provider("vixsrc", health, allowed, budget, || vixsrc::discover(client, title)),
-        run_provider("vidsrc", health, allowed, budget, || vidsrc::discover(client, title)),
-        run_provider("vidfast", health, allowed, budget, || vidfast::discover(client, title)),
-        run_provider("autoembed", health, allowed, budget, || autoembed::discover(client, title)),
-        run_provider("rivestream", health, allowed, budget, || rivestream::discover(client, title)),
-        run_provider("castle", health, allowed, budget, || castle::discover(client, title)),
-        run_provider("vidzee", health, allowed, budget, || vidzee::discover(client, title)),
-        run_provider("cinejoy", health, allowed, budget, || cinejoy::discover(client, title)),
-        run_provider("miruro", health, allowed, budget, || miruro::discover(client, title)),
-        run_provider("allanime", health, allowed, budget, || allanime::discover(client, title)),
+        run_provider("movy", health, budget, || movy::discover(client, title)),
+        run_provider("vixsrc", health, budget, || vixsrc::discover(client, title)),
+        run_provider("vidsrc", health, budget, || vidsrc::discover(client, title)),
+        run_provider("vidfast", health, budget, || vidfast::discover(client, title)),
+        run_provider("autoembed", health, budget, || autoembed::discover(client, title)),
+        run_provider("rivestream", health, budget, || rivestream::discover(client, title)),
+        run_provider("castle", health, budget, || castle::discover(client, title)),
+        run_provider("vidzee", health, budget, || vidzee::discover(client, title)),
+        run_provider("cinejoy", health, budget, || cinejoy::discover(client, title)),
+        run_provider("miruro", health, budget, || miruro::discover(client, title)),
+        run_provider("allanime", health, budget, || allanime::discover(client, title)),
     );
     let mut candidates: Vec<Candidate> = Vec::new();
     for group in [
@@ -838,9 +778,9 @@ async fn discover_ranked(
     candidates.retain(|candidate| seen.insert(candidate.url.clone()));
     candidates.truncate(20);
     if candidates.is_empty() {
-        return Vec::new();
+        return None;
     }
-    let mut verified: Vec<StreamChoice> = join_all(
+    let verified: Vec<StreamChoice> = join_all(
         candidates
             .into_iter()
             .map(|candidate| verify_candidate(client, candidate)),
@@ -849,24 +789,12 @@ async fn discover_ranked(
     .into_iter()
     .flatten()
     .collect();
-    if playback_mode != PlaybackMode::Proxy {
-        let direct: Vec<StreamChoice> = verified
-            .iter()
-            .filter(|choice| choice.is_direct(playback_mode))
-            .cloned()
-            .collect();
-        if !direct.is_empty() {
-            verified = direct;
-        } else if playback_mode == PlaybackMode::Direct {
-            return Vec::new();
-        }
-    }
-    verified.sort_by_key(|choice| Reverse(choice.score()));
-    verified
+    choose_best(verified, playback_mode)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Reverse;
     use super::*;
 
     #[test]
@@ -909,7 +837,6 @@ mod tests {
         assert!(vix_1080.score() > vidsrc_1080.score());
         assert!(vix_1080.score() > movy_1080.score());
         assert!(movy_1080.score() > vix_720.score());
-        assert_eq!(movy_4k.title_label(), "4K UHD · H.264/AAC");
     }
 
     #[test]
@@ -972,34 +899,20 @@ mod tests {
     }
 
     #[test]
-    fn cache_keys_are_mode_and_filter_aware_without_order_sensitivity() {
+    fn cache_keys_are_mode_aware() {
         let key = RequestKey::parse("movie", "tt1375666.json").unwrap();
         assert_eq!(
-            Resolver::result_cache_key(&key, None, PlaybackMode::Proxy),
-            "Movie:tt1375666:proxy:all"
-        );
-        let requested = vec![" Movy ".to_owned(), "VIDSRC".to_owned(), "movy".to_owned()];
-        let sorted = vec!["moyv-wrong".to_owned()];
-        assert_eq!(
-            Resolver::result_cache_key(&key, Some(&requested), PlaybackMode::Proxy),
-            "Movie:tt1375666:proxy:only=movy,vidsrc"
+            Resolver::result_cache_key(&key, PlaybackMode::Proxy),
+            "Movie:tt1375666:proxy"
         );
         assert_ne!(
-            Resolver::result_cache_key(&key, Some(&requested), PlaybackMode::Proxy),
-            Resolver::result_cache_key(&key, Some(&sorted), PlaybackMode::Proxy)
-        );
-        assert_ne!(
-            Resolver::result_cache_key(&key, None, PlaybackMode::Proxy),
-            Resolver::result_cache_key(&key, None, PlaybackMode::Direct)
-        );
-        assert_ne!(
-            Resolver::result_cache_key(&key, None, PlaybackMode::Proxy),
-            Resolver::result_cache_key(&key, Some(&[]), PlaybackMode::Proxy)
+            Resolver::result_cache_key(&key, PlaybackMode::Proxy),
+            Resolver::result_cache_key(&key, PlaybackMode::Direct)
         );
         let episode = RequestKey::parse("series", "tt0944947:1:1.json").unwrap();
         assert_eq!(
-            Resolver::result_cache_key(&episode, None, PlaybackMode::Auto),
-            "Series:tt0944947:1:1:auto:all"
+            Resolver::result_cache_key(&episode, PlaybackMode::Auto),
+            "Series:tt0944947:1:1:auto"
         );
     }
 
@@ -1052,7 +965,6 @@ mod tests {
             let found = run_provider(
                 "miruro",
                 &health,
-                None,
                 Duration::from_secs(1),
                 || async { Vec::<Candidate>::new() },
             )
@@ -1078,7 +990,6 @@ mod tests {
             let found = run_provider(
                 "movy",
                 &health,
-                None,
                 Duration::from_millis(8),
                 || async {
                     std::future::pending::<Vec<Candidate>>().await
@@ -1107,7 +1018,6 @@ mod tests {
         let _ = run_provider(
             "vidsrc",
             &health,
-            None,
             Duration::from_secs(1),
             || async { Vec::<Candidate>::new() },
         )
