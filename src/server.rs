@@ -31,6 +31,7 @@ use crate::{
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
+const FAVICON_SVG: &str = include_str!("../static/favicon.svg");
 const CSP_HEADER: &str =
     "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'";
 const MAX_STREAMS: usize = 4;
@@ -138,6 +139,8 @@ pub fn app(state: AppState) -> Router {
         .route("/", get(index_handler))
         .route("/app.css", get(css_handler))
         .route("/app.js", get(js_handler))
+        .route("/favicon.svg", get(favicon_handler))
+        .route("/favicon.ico", get(favicon_handler))
         .route(
             "/manifest.json",
             get(manifest_handler).options(options_response),
@@ -198,6 +201,10 @@ async fn css_handler() -> Response {
 
 async fn js_handler() -> Response {
     static_response(APP_JS, "application/javascript; charset=utf-8")
+}
+
+async fn favicon_handler() -> Response {
+    static_response(FAVICON_SVG, "image/svg+xml")
 }
 
 async fn manifest_handler() -> Response {
@@ -436,6 +443,14 @@ mod tests {
         assert!(!html.contains("onclick="));
         assert!(!html.contains("View manifest"));
         assert!(html.contains("id=\"copy-btn\""));
+        assert!(html.contains("href=\"/favicon.svg\""));
+
+        for path in ["/favicon.svg", "/favicon.ico"] {
+            let fav = client.get(format!("http://{addr}{path}")).send().await.unwrap();
+            assert_eq!(fav.status(), StatusCode::OK);
+            assert_eq!(fav.headers().get(CONTENT_TYPE).unwrap(), "image/svg+xml");
+            assert!(fav.text().await.unwrap().contains("#0b5ce0"));
+        }
 
         server.abort();
     }
