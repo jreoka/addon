@@ -1,0 +1,11 @@
+pub mod allanime;
+pub mod autoembed;
+pub mod castle;
+pub mod cinejoy;
+pub mod miruro;
+pub mod movy;
+pub mod rivestream;
+pub mod vidfast;
+pub mod vidsrc;
+pub mod vidzee;
+pub mod vixsrc;

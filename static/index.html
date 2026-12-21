@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <title>Play</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="shell">
+    <section class="panel">
+      <div class="identity">
+        <div class="mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+            <path d="M8.5 5.6v12.8a1 1 0 0 0 1.52.85l10.2-6.4a1 1 0 0 0 0-1.7l-10.2-6.4a1 1 0 0 0-1.52.85z"/>
+          </svg>
+        </div>
+        <div class="status-pill">
+          <span class="dot" aria-hidden="true"></span>
+          <span>Online</span>
+        </div>
+      </div>
+      <h1>Play</h1>
+      <p class="subtitle">Movie and series stream addon</p>
+      <div class="copy-box">
+        <input id="manifest-url" type="text" readonly value="https://addon.dill.moe/manifest.json" aria-label="Manifest URL" spellcheck="false">
+        <button id="copy-btn" type="button">Copy</button>
+      </div>
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
